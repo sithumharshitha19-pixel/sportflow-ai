@@ -3,8 +3,6 @@ import re
 from datetime import timedelta
 from typing import Dict, List, Optional, Set, Tuple
 
-import numpy as np
-from sklearn.linear_model import LogisticRegression
 from sqlalchemy.orm import Session
 
 from models import Booking, Court, Customer, Disruption, Facility, RecoveryOffer
@@ -31,10 +29,44 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 2.0 * earth_radius_km * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
 
 
+def _fit_logistic_regression_pure(
+    x_rows: List[List[float]],
+    y_labels: List[int],
+    reg_c: float = 1.0,
+    max_iter: int = 500,
+    learning_rate: float = 0.5,
+) -> List[float]:
+    """Fit L2-regularized logistic regression using pure Python math.exp."""
+    n_samples = len(x_rows)
+    n_features = len(x_rows[0])
+    weights = [0.0] * n_features
+    bias = 0.0
+    reg_strength = 1.0 / max(reg_c, 1e-6)
+
+    for _ in range(max_iter):
+        grad_w = [0.0] * n_features
+        grad_b = 0.0
+        for row, label in zip(x_rows, y_labels):
+            z = bias + sum(weights[j] * row[j] for j in range(n_features))
+            z = max(-30.0, min(30.0, z))
+            prob = 1.0 / (1.0 + math.exp(-z))
+            err = prob - float(label)
+            grad_b += err
+            for j in range(n_features):
+                grad_w[j] += err * row[j]
+
+        bias -= learning_rate * (grad_b / n_samples)
+        for j in range(n_features):
+            step = (grad_w[j] + reg_strength * weights[j]) / n_samples
+            weights[j] -= learning_rate * step
+
+    return weights
+
+
 def calibrate_weights(db: Session) -> Dict:
     """
-    Train LogisticRegression on historical ACCEPTED vs DECLINED RecoveryOffers
-    when at least 5 resolved feedback samples exist, returning active feature weights.
+    Train pure-Python L2 logistic regression on historical ACCEPTED vs DECLINED
+    RecoveryOffers when at least 5 resolved feedback samples exist, returning active weights.
     """
     feedback_offers = (
         db.query(RecoveryOffer)
@@ -67,8 +99,8 @@ def calibrate_weights(db: Session) -> Dict:
             "weights": dict(DEFAULT_WEIGHTS),
         }
 
-    x_rows = []
-    y_labels = []
+    x_rows: List[List[float]] = []
+    y_labels: List[int] = []
     for offer in feedback_offers:
         bd = offer.score_breakdown or {}
         x_rows.append(
@@ -81,31 +113,26 @@ def calibrate_weights(db: Session) -> Dict:
         )
         y_labels.append(1 if offer.bpm_state == "ACCEPTED" else 0)
 
-    X = np.array(x_rows, dtype=float)
-    y = np.array(y_labels, dtype=int)
+    learned_coefs = _fit_logistic_regression_pure(x_rows, y_labels)
+    raw_coefs = [max(c, 0.02) for c in learned_coefs]
+    coef_sum = sum(raw_coefs)
+    learned_norm = [c / coef_sum for c in raw_coefs]
 
-    clf = LogisticRegression(C=1.0, max_iter=500, random_state=42)
-    clf.fit(X, y)
-
-    raw_coefs = np.maximum(clf.coef_[0], 0.02)
-    learned_norm = raw_coefs / np.sum(raw_coefs)
-    prior_vec = np.array(
-        [
-            DEFAULT_WEIGHTS["time_proximity"],
-            DEFAULT_WEIGHTS["geographic_distance"],
-            DEFAULT_WEIGHTS["facility_quality"],
-            DEFAULT_WEIGHTS["customer_preference"],
-        ],
-        dtype=float,
-    )
-    blended = 0.65 * prior_vec + 0.35 * learned_norm
-    blended = blended / np.sum(blended)
+    prior_vec = [
+        DEFAULT_WEIGHTS["time_proximity"],
+        DEFAULT_WEIGHTS["geographic_distance"],
+        DEFAULT_WEIGHTS["facility_quality"],
+        DEFAULT_WEIGHTS["customer_preference"],
+    ]
+    blended = [0.65 * p + 0.35 * l for p, l in zip(prior_vec, learned_norm)]
+    blended_sum = sum(blended)
+    blended = [v / blended_sum for v in blended]
 
     active_weights = {
-        "time_proximity": round(float(blended[0]), 4),
-        "geographic_distance": round(float(blended[1]), 4),
-        "facility_quality": round(float(blended[2]), 4),
-        "customer_preference": round(float(blended[3]), 4),
+        "time_proximity": round(blended[0], 4),
+        "geographic_distance": round(blended[1], 4),
+        "facility_quality": round(blended[2], 4),
+        "customer_preference": round(blended[3], 4),
     }
 
     return {
